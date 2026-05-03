@@ -1,0 +1,295 @@
+#!/usr/bin/env python3
+"""
+uninstall_app - 完全卸载已注册的股票软件
+
+功能：
+  1. 停止 app（杀进程 + wineserver -k）
+  2. 删除 bottle 目录
+  3. 删除日志文件
+  4. 从 stock_apps.json 注销并删除 wrapper
+
+用法: uninstall_app <app_id> [--force]
+  --force   跳过确认提示
+
+注意：不调用 unregister_app（避免锁冲突），直接在内部完成注销。
+"""
+
+import fcntl
+import json
+import ntpath
+import os
+import shutil
+import subprocess
+import sys
+import uuid
+from pathlib import Path
+
+
+CONSOLE_DIR = Path(__file__).resolve().parent.parent
+CONFIG_FILE = CONSOLE_DIR / "stock_apps.json"
+LOCK_FILE = CONSOLE_DIR / ".stock_apps.lock"
+SCRIPTS_DIR = CONSOLE_DIR / "scripts"
+
+
+def load_config():
+    if not CONFIG_FILE.exists():
+        return {"version": 1, "apps": []}
+    with CONFIG_FILE.open(encoding="utf-8") as f:
+        return json.load(f)
+
+
+def find_app(data, app_id):
+    for app in data.get("apps", []):
+        if app.get("id") == app_id:
+            return app
+    return None
+
+
+def process_scopes(app):
+    """Return fixed command-line strings that uniquely identify this app."""
+    scopes = []
+    exe = app.get("exe_path_win", "")
+    if exe:
+        scopes.append(exe)
+        dirname = ntpath.dirname(exe)
+        if dirname and dirname != exe:
+            scopes.append(dirname)
+    bottle_path = app.get("bottle_path", "")
+    if bottle_path:
+        scopes.append(bottle_path)
+    return scopes
+
+
+def iter_processes():
+    try:
+        result = subprocess.run(
+            ["ps", "-axo", "pid=,command="],
+            check=False,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            text=True,
+        )
+    except Exception:
+        return []
+
+    processes = []
+    for line in result.stdout.splitlines():
+        stripped = line.strip()
+        if not stripped:
+            continue
+        parts = stripped.split(None, 1)
+        if not parts or not parts[0].isdigit():
+            continue
+        pid = int(parts[0])
+        command = parts[1] if len(parts) > 1 else ""
+        processes.append((pid, command))
+    return processes
+
+
+def kill_processes_for_app(app):
+    """Kill only processes whose command line belongs to this app."""
+    scopes = [scope for scope in process_scopes(app) if scope]
+    if scopes:
+        for pid, command in iter_processes():
+            if pid == os.getpid():
+                continue
+            if any(scope in command for scope in scopes):
+                try:
+                    subprocess.run(["kill", "-9", str(pid)], stderr=subprocess.DEVNULL)
+                except Exception:
+                    pass
+        return
+
+    # Custom apps without exe_path_win keep the old fallback behavior.
+    for pattern in app.get("process_patterns", []):
+        if not pattern:
+            continue
+        try:
+            subprocess.run(
+                ["pkill", "-9", "-if", pattern],
+                stderr=subprocess.DEVNULL,
+            )
+        except Exception:
+            pass
+
+
+def stop_app_processes(app):
+    """Stop the app bottle and scoped app processes."""
+    bottle_path = app.get("bottle_path", "")
+    wine_dir = app.get("wine_dir", "")
+    home = Path.home()
+
+    # Kill wineserver for this exact bottle first. This is precise because WINEPREFIX is set.
+    if bottle_path and wine_dir:
+        for base_id in ["local.voltel-bottle", "com.isaacmarovitz.Whisky"]:
+            wineserver = (
+                home
+                / "Library"
+                / "Application Support"
+                / base_id
+                / "Libraries"
+                / wine_dir
+                / "bin"
+                / "wineserver"
+            )
+            if wineserver.exists():
+                env = os.environ.copy()
+                env["WINEPREFIX"] = bottle_path
+                try:
+                    subprocess.run(
+                        [str(wineserver), "-k"],
+                        env=env,
+                        stderr=subprocess.DEVNULL,
+                        timeout=10,
+                    )
+                except Exception:
+                    pass
+                break
+
+    # Then clean up remaining processes that clearly belong to this app.
+    kill_processes_for_app(app)
+
+
+def is_safe_bottle_path(bottle_path):
+    """Only remove a concrete Whisky/Voltel bottle directory."""
+    if not bottle_path:
+        return False
+    try:
+        path = Path(bottle_path).expanduser().resolve()
+    except Exception:
+        return False
+    if path.name in ("", ".", ".."):
+        return False
+    try:
+        uuid.UUID(path.name)
+    except ValueError:
+        return False
+    parts = path.parts
+    return "Bottles" in parts and len(parts) >= 2 and parts[-2] == "Bottles"
+
+
+def delete_bottle(bottle_path):
+    """Delete the bottle directory"""
+    if not bottle_path or not os.path.exists(bottle_path):
+        print(f"  Bottle path not found or already deleted: {bottle_path}")
+        return
+    if not is_safe_bottle_path(bottle_path):
+        print(f"  ⚠ Refuse to delete unsafe bottle path: {bottle_path}")
+        return
+
+    shutil.rmtree(bottle_path, ignore_errors=True)
+    if not os.path.exists(bottle_path):
+        print(f"  ✓ Bottle deleted: {bottle_path}")
+    else:
+        print(f"  ⚠ Failed to delete bottle: {bottle_path}")
+
+
+def delete_log(log_path_raw):
+    """Delete the app log file"""
+    if not log_path_raw:
+        return
+    log_path = str(Path.home()) + log_path_raw[1:] if log_path_raw.startswith("~") else log_path_raw
+    log_file = Path(log_path)
+    if log_file.exists():
+        log_file.unlink()
+        print(f"  ✓ Log deleted: {log_path}")
+
+
+def do_unregister(data, app_id):
+    """内部注销：从 json 移除 + 删除 wrapper，持有锁时直接操作"""
+    before = len(data.get("apps", []))
+    data["apps"] = [app for app in data.get("apps", []) if app.get("id") != app_id]
+    if len(data["apps"]) == before:
+        print(f"  ⚠ App '{app_id}' not found in config (already removed)")
+        return True
+
+    CONFIG_FILE.parent.mkdir(parents=True, exist_ok=True)
+    with CONFIG_FILE.open("w", encoding="utf-8") as f:
+        json.dump(data, f, indent=2, ensure_ascii=False)
+        f.write("\n")
+
+    removed = 0
+    for action in ("start", "stop"):
+        path = SCRIPTS_DIR / f"{app_id}_{action}.sh"
+        if path.exists():
+            path.unlink()
+            print(f"  ✓ 删除 wrapper: {path.name}")
+            removed += 1
+    if removed == 0:
+        print(f"  ✓ 已从 stock_apps.json 注销（无 wrapper 需删除）")
+    else:
+        print(f"  ✓ 已从 stock_apps.json 注销")
+    return True
+
+
+def confirm(app_name, app_id, force=False):
+    if force:
+        return True
+    print(f"\n  确认卸载「{app_name}」({app_id})？")
+    print(f"  将删除：")
+    print(f"    - 该软件所属 bottle/安装目录中的进程")
+    print(f"    - 整个 bottle 数据目录")
+    print(f"    - 运行日志")
+    print(f"    - 控制台注册信息")
+    print(f"  此操作不可恢复！")
+    print("")
+    try:
+        answer = input("  输入 YES 确认卸载: ").strip()
+        return answer == "YES"
+    except (EOFError, KeyboardInterrupt):
+        print("")
+        return False
+
+
+def main(argv):
+    if len(argv) < 1 or argv[0] in ("-h", "--help"):
+        print("用法: uninstall_app <app_id> [--force]")
+        print("")
+        print("完全卸载指定的股票软件，包括删除 bottle 数据目录。")
+        return 1
+
+    app_id = argv[0]
+    force = "--force" in argv
+
+    data = load_config()
+    app = find_app(data, app_id)
+
+    if not app:
+        print(f"ERROR: App '{app_id}' not found in configuration", file=sys.stderr)
+        print("", file=sys.stderr)
+        print("已注册的 app:", file=sys.stderr)
+        for a in data.get("apps", []):
+            print(f"  {a['id']} - {a.get('name', '')}", file=sys.stderr)
+        return 1
+
+    app_name = app.get("name", app_id)
+    bottle_path = app.get("bottle_path", "")
+
+    if not confirm(app_name, app_id, force):
+        print("已取消")
+        return 0
+
+    print(f"\n卸载 {app_name}...")
+
+    print("  Step 1: 停止进程...")
+    stop_app_processes(app)
+
+    print("  Step 2: 删除 bottle...")
+    delete_bottle(bottle_path)
+
+    print("  Step 3: 删除日志...")
+    delete_log(app.get("log_path", ""))
+
+    print("  Step 4: 注销控制台...")
+    do_unregister(data, app_id)
+
+    print("")
+    print(f"✓ {app_name} 已卸载完成")
+    return 0
+
+
+if __name__ == "__main__":
+    CONSOLE_DIR.mkdir(parents=True, exist_ok=True)
+    with LOCK_FILE.open("w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        sys.exit(main(sys.argv[1:]))

@@ -1,0 +1,65 @@
+#!/usr/bin/env python3
+"""
+unregister_app - 从 stock_console 移除已注册软件
+"""
+
+import json
+import fcntl
+import sys
+from pathlib import Path
+
+
+CONSOLE_DIR = Path(__file__).resolve().parent.parent
+CONFIG_FILE = CONSOLE_DIR / "stock_apps.json"
+LOCK_FILE = CONSOLE_DIR / ".stock_apps.lock"
+SCRIPTS_DIR = CONSOLE_DIR / "scripts"
+
+
+def load_config():
+    if not CONFIG_FILE.exists():
+        return {"version": 1, "apps": []}
+    with CONFIG_FILE.open(encoding="utf-8") as f:
+        return json.load(f)
+
+
+def save_config(data):
+    CONFIG_FILE.parent.mkdir(parents=True, exist_ok=True)
+    with CONFIG_FILE.open("w", encoding="utf-8") as f:
+        json.dump(data, f, indent=2, ensure_ascii=False)
+        f.write("\n")
+
+
+def main(argv):
+    if len(argv) != 1:
+        print("Usage: unregister_app <app_id>", file=sys.stderr)
+        return 1
+
+    app_id = argv[0]
+    data = load_config()
+    before = len(data.get("apps", []))
+    data["apps"] = [app for app in data.get("apps", []) if app.get("id") != app_id]
+
+    if len(data["apps"]) == before:
+        print(f"ERROR: App '{app_id}' not found", file=sys.stderr)
+        return 1
+
+    save_config(data)
+
+    removed = []
+    for action in ("start", "stop"):
+        path = SCRIPTS_DIR / f"{app_id}_{action}.sh"
+        if path.exists():
+            path.unlink()
+            removed.append(path)
+
+    print(f"App unregistered: {app_id}")
+    for path in removed:
+        print(f"  删除 wrapper: {path}")
+    return 0
+
+
+if __name__ == "__main__":
+    CONSOLE_DIR.mkdir(parents=True, exist_ok=True)
+    with LOCK_FILE.open("w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        sys.exit(main(sys.argv[1:]))

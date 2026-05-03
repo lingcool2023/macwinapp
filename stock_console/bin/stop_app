@@ -1,0 +1,16 @@
+#!/bin/bash
+# stop_app <app_id> - 关闭指定的 app
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+source "$SCRIPT_DIR/../lib/apps.sh"
+source "$SCRIPT_DIR/../lib/process.sh"
+
+if [ -z "$1" ]; then
+    echo "Usage: $0 <app_id>"
+    echo ""
+    echo "Available apps:"
+    apps_list_names | awk -F'|' '{printf "  %-10s %s\n", $1, $2}'
+    exit 1
+fi
+
+app_stop "$1"

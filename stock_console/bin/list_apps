@@ -1,0 +1,55 @@
+#!/bin/bash
+# list_apps - 列出所有 app 和运行状态
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+source "$SCRIPT_DIR/../lib/apps.sh"
+source "$SCRIPT_DIR/../lib/process.sh"
+
+ensure_config
+
+echo ""
+echo "================================================"
+echo "   股票软件控制台 - 应用列表"
+echo "================================================"
+
+COUNT=0
+while IFS='|' read -r app_id name; do
+    [ -z "$app_id" ] && continue
+    COUNT=$((COUNT+1))
+    
+    if app_is_running "$app_id"; then
+        STATUS="${GREEN}● 运行中${NC}"
+        PID=$(app_get_main_pid "$app_id")
+        STATUS="$STATUS (PID $PID)"
+    else
+        STATUS="${YELLOW}○ 未运行${NC}"
+    fi
+    
+    bottle=$(app_get "$app_id" "bottle_path")
+    bottle_short=$(basename "$bottle")
+    wine_dir=$(app_get "$app_id" "wine_dir")
+    start_wrapper="$CONSOLE_DIR/scripts/${app_id}_start.sh"
+    stop_wrapper="$CONSOLE_DIR/scripts/${app_id}_stop.sh"
+    
+    echo ""
+    echo -e "  [$app_id]  $name  —  $STATUS"
+    echo -e "    bottle: $bottle_short"
+    echo -e "    wine:   $wine_dir"
+    if [ -x "$start_wrapper" ] && [ -x "$stop_wrapper" ]; then
+        echo -e "    start:  $start_wrapper"
+        echo -e "    stop:   $stop_wrapper"
+    else
+        echo -e "    wrapper: ${YELLOW}未生成，运行 bin/register_app 更新注册${NC}"
+    fi
+done <<< "$(apps_list_names)"
+
+if [ "$COUNT" -eq 0 ]; then
+    echo ""
+    echo "  （没有已注册的应用）"
+    echo ""
+    echo "  运行 $CONSOLE_DIR/bin/register_app 注册应用"
+fi
+
+echo ""
+echo "================================================"
+echo ""

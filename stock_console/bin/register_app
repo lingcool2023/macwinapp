@@ -1,0 +1,457 @@
+#!/usr/bin/env python3
+"""
+register_app - 注册股票软件到 stock_console
+
+支持两种模式：
+  1. 参数式：install.sh 调用
+  2. 交互式：用户手动注册新软件
+"""
+
+import argparse
+import fcntl
+import json
+import re
+import subprocess
+import sys
+from pathlib import Path
+
+
+CONSOLE_DIR = Path(__file__).resolve().parent.parent
+CONFIG_FILE = CONSOLE_DIR / "stock_apps.json"
+LOCK_FILE = CONSOLE_DIR / ".stock_apps.lock"
+SCRIPTS_DIR = CONSOLE_DIR / "scripts"
+BOTTLES_DIR = Path.home() / "Library" / "Containers" / "local.voltel-bottle" / "Bottles"
+
+
+PRESETS = {
+    "ths": {
+        "name": "同花顺",
+        "wine_dir": "window-over",
+        "args": [
+            "launcher=1",
+            "--disable-gpu",
+            "--disable-gpu-compositing",
+            "--disable-software-rasterizer",
+            "--disable-accelerated-2d-canvas",
+            "--use-gl=swiftshader",
+            "--no-sandbox",
+            "--in-process-gpu",
+        ],
+        "env": {
+            "DOTNET_EnableWriteXorExecute": "0",
+            "DOTNET_SYSTEM_GLOBALIZATION_INVARIANT": "1",
+            "WINEDLLOVERRIDES": "mscoree=d;mshtml=d",
+        },
+        "process_patterns": [
+            "hexin",
+            "HxExternal",
+            "hxdaemon",
+            "hxperfor",
+            "xiadan",
+            "hexinhelper",
+            "hexinlauncher",
+            "docookie",
+            "UserGuide",
+            "hevo",
+        ],
+        "log_path": "~/ths_run.log",
+    },
+    "ths_yuanhang": {
+        "name": "同花顺远航版",
+        "wine_dir": "window-over",
+        "args": [
+            "--no-sandbox",
+            "--in-process-gpu",
+            "--disable-gpu",
+            "--disable-gpu-compositing",
+            "--disable-software-rasterizer",
+            "--disable-accelerated-2d-canvas",
+            "--use-gl=swiftshader",
+        ],
+        "env": {
+            "DOTNET_EnableWriteXorExecute": "0",
+            "DOTNET_SYSTEM_GLOBALIZATION_USENLS": "1",
+        },
+        "process_patterns": [
+            "hexin",
+            "HxExternal",
+            "hxdaemon",
+            "hxperfor",
+            "xiadan",
+            "hexinhelper",
+            "hexinlauncher",
+            "docookie",
+            "UserGuide",
+            "hevo",
+            "happ",
+            "CefSharp",
+        ],
+        "log_path": "~/ths_yuanhang_run.log",
+    },
+    "ths_qht": {
+        "name": "同花顺期货通",
+        "wine_dir": "window-over",
+        "args": [
+            "--no-sandbox",
+            "--in-process-gpu",
+            "--disable-gpu",
+            "--disable-gpu-compositing",
+            "--disable-software-rasterizer",
+            "--disable-accelerated-2d-canvas",
+            "--use-gl=swiftshader",
+        ],
+        "env": {
+            "DOTNET_EnableWriteXorExecute": "0",
+            "DOTNET_SYSTEM_GLOBALIZATION_USENLS": "1",
+        },
+        "process_patterns": [
+            "happ",
+            "hexinlauncher",
+            "StockTradeApp",
+            "CefSharp",
+            "hxperformance",
+            "hxdaemonprocess",
+            "hevo",
+        ],
+        "log_path": "~/ths_qht_run.log",
+    },
+    "tdx": {
+        "name": "通达信",
+        "wine_dir": "Engine",
+        "args": [
+            "--disable-gpu",
+            "--no-sandbox",
+            "--disable-software-rasterizer",
+            "--in-process-gpu",
+        ],
+        "env": {
+            "WINEDEBUG": "-all",
+            "WINEDLLOVERRIDES": "mscoree=d;mshtml=d",
+        },
+        "process_patterns": [
+            "TdxW",
+            "tdxcef",
+            "AutoUpEx",
+            "NodeTool",
+            "QsAssist",
+            "TdxNonSP",
+            "TdxSP",
+        ],
+        "log_path": "~/tdx_run.log",
+    },
+    "custom": {
+        "name": "",
+        "wine_dir": "Wine",
+        "args": [],
+        "env": {},
+        "process_patterns": [],
+        "log_path": "~/app_run.log",
+    },
+}
+
+
+def load_config():
+    if not CONFIG_FILE.exists():
+        return {"version": 1, "apps": []}
+    with CONFIG_FILE.open(encoding="utf-8") as f:
+        return json.load(f)
+
+
+def save_config(data):
+    CONFIG_FILE.parent.mkdir(parents=True, exist_ok=True)
+    with CONFIG_FILE.open("w", encoding="utf-8") as f:
+        json.dump(data, f, indent=2, ensure_ascii=False)
+        f.write("\n")
+
+
+def app_exists(data, app_id):
+    return any(app.get("id") == app_id for app in data.get("apps", []))
+
+
+def validate_app_id(app_id):
+    if not re.match(r"^[A-Za-z0-9_-]+$", app_id or ""):
+        raise ValueError("App ID 只能包含英文、数字、下划线和连字符")
+
+
+def parse_key_value(items, label):
+    result = {}
+    for item in items or []:
+        if "=" not in item:
+            raise ValueError(f"{label} 必须使用 KEY=VALUE 格式: {item}")
+        key, value = item.split("=", 1)
+        if not key:
+            raise ValueError(f"{label} 的 KEY 不能为空: {item}")
+        result[key] = value
+    return result
+
+
+def list_bottles():
+    bottles = []
+    if not BOTTLES_DIR.exists():
+        return bottles
+
+    for path in sorted(BOTTLES_DIR.iterdir()):
+        if not path.is_dir():
+            continue
+        name = path.name
+        metadata = path / "Metadata.plist"
+        if metadata.exists():
+            try:
+                out = subprocess.check_output(
+                    ["plutil", "-extract", "name", "raw", str(metadata)],
+                    stderr=subprocess.DEVNULL,
+                    text=True,
+                ).strip()
+                if out:
+                    name = out
+            except Exception:
+                pass
+        bottles.append((name, str(path)))
+    return bottles
+
+
+def prompt(text, default=None, required=True):
+    suffix = f" [{default}]" if default else ""
+    while True:
+        value = input(f"{text}{suffix}: ").strip()
+        if not value and default is not None:
+            value = default
+        if value or not required:
+            return value
+        print("  不能为空")
+
+
+def prompt_list(text, defaults):
+    default_text = " ".join(defaults)
+    raw = prompt(text, default_text, required=False)
+    return [item for item in raw.split() if item]
+
+
+def prompt_env(defaults):
+    env = dict(defaults)
+    print("环境变量（直接回车结束，格式 KEY=VALUE）")
+    if env:
+        print("  当前默认值:")
+        for key, value in env.items():
+            print(f"    {key}={value}")
+    while True:
+        raw = input("  env> ").strip()
+        if not raw:
+            return env
+        if "=" not in raw:
+            print("  请使用 KEY=VALUE 格式")
+            continue
+        key, value = raw.split("=", 1)
+        if not key:
+            print("  KEY 不能为空")
+            continue
+        env[key] = value
+
+
+def choose_preset():
+    print("选择预设:")
+    print("  1) ths          - 同花顺系列（CrossOver Wine）")
+    print("  2) ths_yuanhang - 同花顺远航版（CrossOver Wine + CefSharp）")
+    print("  3) ths_qht      - 同花顺期货通（CrossOver Wine + CefSharp）")
+    print("  4) tdx          - 通达信系列（Wine 11.7）")
+    print("  5) custom       - 自定义")
+    choices = {
+        "1": "ths",
+        "2": "ths_yuanhang",
+        "3": "ths_qht",
+        "4": "tdx",
+        "5": "custom",
+        "ths": "ths",
+        "ths_yuanhang": "ths_yuanhang",
+        "ths_qht": "ths_qht",
+        "tdx": "tdx",
+        "custom": "custom",
+    }
+    while True:
+        value = input("选择: ").strip()
+        if value in choices:
+            return choices[value]
+        print("  请输入 1/2/3/4/5 或 ths/ths_yuanhang/ths_qht/tdx/custom")
+
+
+def choose_bottle():
+    bottles = list_bottles()
+    if bottles:
+        print("选择 bottle:")
+        for idx, (name, path) in enumerate(bottles, 1):
+            print(f"  {idx}) {name} - {path}")
+        print("  c) 自定义路径")
+        while True:
+            value = input("选择: ").strip()
+            if value.lower() == "c":
+                return prompt("bottle 路径")
+            if value.isdigit() and 1 <= int(value) <= len(bottles):
+                return bottles[int(value) - 1][1]
+            print("  请输入序号或 c")
+    return prompt("bottle 路径")
+
+
+def build_wrapper(app_id, action):
+    target = "start_app" if action == "start" else "stop_app"
+    path = SCRIPTS_DIR / f"{app_id}_{action}.sh"
+    content = f"""#!/bin/bash
+SCRIPT_DIR="$(cd "$(dirname "${{BASH_SOURCE[0]}}")" && pwd)"
+exec "$SCRIPT_DIR/../bin/{target}" "{app_id}"
+"""
+    path.write_text(content, encoding="utf-8")
+    path.chmod(0o755)
+    return path
+
+
+def write_wrappers(app_id):
+    SCRIPTS_DIR.mkdir(parents=True, exist_ok=True)
+    return build_wrapper(app_id, "start"), build_wrapper(app_id, "stop")
+
+
+def upsert_app(data, app):
+    apps = data.setdefault("apps", [])
+    for idx, existing in enumerate(apps):
+        if existing.get("id") == app["id"]:
+            apps[idx] = app
+            return "updated"
+    apps.append(app)
+    return "registered"
+
+
+def confirm_or_reenter_id(data, app_id, assume_yes=False):
+    while app_exists(data, app_id):
+        if assume_yes:
+            return app_id
+        answer = input(f"App ID '{app_id}' 已存在，是否覆盖？(y/n): ").strip().lower()
+        if answer in ("y", "yes"):
+            return app_id
+        if answer in ("n", "no"):
+            app_id = prompt("请重新输入 App ID")
+            try:
+                validate_app_id(app_id)
+            except ValueError as exc:
+                print(f"  {exc}")
+                continue
+        else:
+            print("  请输入 y 或 n")
+    return app_id
+
+
+def build_app_from_args(args):
+    if args.preset not in PRESETS:
+        raise ValueError(f"未知 preset: {args.preset}")
+    if not args.bottle:
+        raise ValueError("缺少 --bottle")
+    if not args.exe:
+        raise ValueError("缺少 --exe")
+
+    preset = PRESETS[args.preset]
+    app_id = args.id or args.preset
+    validate_app_id(app_id)
+
+    env = dict(preset["env"])
+    env.update(parse_key_value(args.env, "--env"))
+
+    return {
+        "id": app_id,
+        "name": args.name or preset["name"] or app_id,
+        "bottle_path": args.bottle,
+        "wine_dir": args.wine_dir or preset["wine_dir"],
+        "exe_path_win": args.exe,
+        "args": args.arg if args.arg else list(preset["args"]),
+        "env": env,
+        "process_patterns": args.process if args.process else list(preset["process_patterns"]),
+        "log_path": args.log_path or preset["log_path"].replace("~/app", f"~/{app_id}"),
+    }
+
+
+def build_app_interactive():
+    preset_name = choose_preset()
+    preset = PRESETS[preset_name]
+    default_id = "" if preset_name == "custom" else preset_name
+    app_id = prompt("App ID (英文)", default_id if default_id else None)
+    validate_app_id(app_id)
+
+    name = prompt("显示名字", preset["name"] if preset["name"] else app_id)
+    bottle = choose_bottle()
+    exe = prompt("exe 路径", required=True)
+    wine_dir = prompt("Wine 目录", preset["wine_dir"])
+    args = prompt_list("启动参数（空格分隔）", preset["args"])
+    env = prompt_env(preset["env"])
+    process_patterns = prompt_list("进程匹配模式（空格分隔）", preset["process_patterns"])
+    log_path = prompt("日志路径", preset["log_path"].replace("~/app", f"~/{app_id}"))
+
+    return {
+        "id": app_id,
+        "name": name,
+        "bottle_path": bottle,
+        "wine_dir": wine_dir,
+        "exe_path_win": exe,
+        "args": args,
+        "env": env,
+        "process_patterns": process_patterns,
+        "log_path": log_path,
+    }
+
+
+def parse_args(argv):
+    parser = argparse.ArgumentParser(description="注册股票软件到 stock_console")
+    parser.add_argument("--preset", choices=sorted(PRESETS.keys()))
+    parser.add_argument("--id")
+    parser.add_argument("--name")
+    parser.add_argument("--bottle")
+    parser.add_argument("--wine-dir")
+    parser.add_argument("--exe")
+    parser.add_argument("--log-path")
+    parser.add_argument("--yes", action="store_true", help="已存在同名 app 时直接覆盖")
+    parser.add_argument("--arg", action="append", default=[])
+    parser.add_argument("--env", action="append", default=[])
+    parser.add_argument("--process", action="append", default=[])
+    return parser.parse_args(argv)
+
+
+def main(argv):
+    data = load_config()
+
+    if argv:
+        args = parse_args(argv)
+        if not args.preset:
+            raise ValueError("参数式注册必须提供 --preset")
+        app = build_app_from_args(args)
+    else:
+        app = build_app_interactive()
+
+    original_id = app["id"]
+    original_log_path = app.get("log_path")
+    app["id"] = confirm_or_reenter_id(data, app["id"], assume_yes=args.yes if argv else False)
+    if app["id"] != original_id and original_log_path in (
+        f"~/{original_id}_run.log",
+        "~/ths_run.log",
+        "~/ths_yuanhang_run.log",
+        "~/ths_qht_run.log",
+        "~/tdx_run.log",
+        "~/app_run.log",
+    ):
+        app["log_path"] = f"~/{app['id']}_run.log"
+    status = upsert_app(data, app)
+    save_config(data)
+    start_wrapper, stop_wrapper = write_wrappers(app["id"])
+
+    print("")
+    print(f"App {status}: {app['id']} ({app['name']})")
+    print(f"  启动: {start_wrapper}")
+    print(f"  关闭: {stop_wrapper}")
+
+
+if __name__ == "__main__":
+    try:
+        CONSOLE_DIR.mkdir(parents=True, exist_ok=True)
+        with LOCK_FILE.open("w") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            main(sys.argv[1:])
+    except KeyboardInterrupt:
+        print("\n已取消", file=sys.stderr)
+        sys.exit(130)
+    except Exception as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        sys.exit(1)

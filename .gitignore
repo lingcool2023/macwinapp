@@ -1,0 +1,17 @@
+.DS_Store
+__pycache__/
+*.py[cod]
+*.log
+
+stock_console/stock_apps.json
+stock_console/.stock_apps.lock
+stock_console/scripts/
+
+**/packages/*.exe
+**/packages/*.EXE
+**/packages/*.zip
+**/packages/*.tar.xz
+**/packages/*.7z
+**/packages/*.msi
+
+*.app

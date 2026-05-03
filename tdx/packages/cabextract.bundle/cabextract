@@ -1,0 +1,4 @@
+#!/bin/bash
+# cabextract bundle 的启动脚本
+BUNDLE_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+exec "$BUNDLE_DIR/bin/cabextract" "$@"
